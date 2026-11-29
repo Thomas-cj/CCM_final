@@ -29,6 +29,7 @@ DURATION_MAP = {
     141: 5, 142: 5, 143: 4, 144: 4, 145: 3, 146: 4, 147: 4, 148: 5, 149: 5, 150: 3,
 }
 
+
 def get_language_info(stim_val: int) -> tuple[str, int]:
     """Returns (language_name, language_id) from StimVal (1-150)."""
     if 1 <= stim_val <= 30:
@@ -102,7 +103,7 @@ def preprocess_subject(
     # --- A. Load Raw BrainVision Data (2500 Hz) ---
     raw = mne.io.read_raw_brainvision(vhdr_path, preload=True, verbose=False)
 
-# --- B. Configure Channel Types (VEOG/HEOG as eog, Audio as misc) & Montage ---
+    # --- B. Configure Channel Types (VEOG/HEOG as eog, Audio as misc) & Montage ---
     ch_type_map = {}
     if "VEOG" in raw.ch_names:
         ch_type_map["VEOG"] = "eog"
@@ -110,7 +111,7 @@ def preprocess_subject(
         ch_type_map["HEOG"] = "eog"
     if "Audio" in raw.ch_names:
         ch_type_map["Audio"] = "misc"
-    raw.set_channel_types(ch_type_map)
+    raw.set_channel_types(ch_type_map, on_unit_change="ignore")
 
     montage = mne.channels.make_standard_montage("easycap-M1")
     raw.set_montage(montage, on_missing="ignore", verbose=False)
@@ -137,24 +138,27 @@ def preprocess_subject(
     # Common Average Reference across the 61 scalp channels
     raw.set_eeg_reference("average", projection=False, verbose=False)
 
-    # Common Average Reference across the 61 scalp channels
-    raw.set_eeg_reference("average", projection=False, verbose=False)
-
     # --- F. Integer Decimation (2500 Hz -> 250 Hz, factor of 10) ---
     raw.resample(sfreq=target_sfreq, npad="auto", verbose=False)
 
-    # --- G. Extract Events & Merge E-Prime Comprehension Labels ---
+    # --- G. Extract Stimulus Events & Merge E-Prime Comprehension Labels ---
     events, event_id = mne.events_from_annotations(raw, verbose=False)
     eprime_df = parse_eprime_txt(txt_path)
     resp_lookup = dict(zip(eprime_df["StimVal"], eprime_df["Comprehension_RESP"]))
 
     code_to_stimval = {}
     for desc, code in event_id.items():
+        # Strictly require BrainVision 'Stimulus/' prefix so 'Response/R 1..3' is ignored
+        if not desc.startswith("Stimulus/"):
+            continue
         digits = "".join(filter(str.isdigit, desc))
         if digits:
             val = int(digits)
             if 1 <= val <= 150:
                 code_to_stimval[code] = val
+
+    stim_events = [e for e in events if e[2] in code_to_stimval]
+    print(f"  Matched {len(stim_events)} stimulus trials (expected 150)")
 
     # --- H. Variable-Duration Trial Slicing -> 400 ms & 1 s Sliding Windows ---
     window_configs = {
@@ -176,10 +180,7 @@ def preprocess_subject(
         y_comp = []
         stim_ids = []
 
-        for sample_onset, _, event_code in events:
-            if event_code not in code_to_stimval:
-                continue
-
+        for sample_onset, _, event_code in stim_events:
             stim_val = code_to_stimval[event_code]
             duration_sec = DURATION_MAP[stim_val]
             _, lang_id = get_language_info(stim_val)
@@ -234,8 +235,9 @@ def save_preprocessed_subject(
 
 
 if __name__ == "__main__":
-    raw_dir = Path("../data/raw")
-    preprocessed_dir = Path("../data/preprocessed")
+    PROJECT_ROOT = Path(__file__).resolve().parent.parent
+    raw_dir = PROJECT_ROOT / "data" / "raw"
+    preprocessed_dir = PROJECT_ROOT / "data" / "preprocessed"
     subjects = ["0009", "0010", "0013", "0014", "0015", "0017"]
 
     for subj in subjects:
