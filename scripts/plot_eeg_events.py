@@ -1,3 +1,4 @@
+from collections import Counter
 from pathlib import Path
 from matplotlib.backends.backend_pdf import PdfPages
 import matplotlib.pyplot as plt
@@ -59,13 +60,10 @@ def stimval_to_lang(stim_val: int) -> str:
 
 
 # ==============================================================================
-# 2. E-PRIME RESPONSE PARSER & .VMRK TRIAL EXTRACTOR
+# 2. E-PRIME SEQUENCE PARSER & 7-BIT MODULO-128 CONTIGUOUS ALIGNER
 # ==============================================================================
-def parse_eprime_responses(txt_path: Path) -> dict[int, int]:
-    """
-    Parses E-Prime 3 .txt export (typically UTF-16LE) and returns a mapping
-    of {StimVal: Comprehension_RESP} (1=Yes, 2=Partial, 3=No).
-    """
+def parse_eprime_sequence(txt_path: Path) -> list[dict]:
+    """Extracts the ordered sequence of experimental trials from E-Prime 3 .txt."""
     text = ""
     for enc in ("utf-16", "utf-8", "latin1"):
         try:
@@ -74,7 +72,7 @@ def parse_eprime_responses(txt_path: Path) -> dict[int, int]:
         except UnicodeDecodeError:
             continue
 
-    resp_lookup = {}
+    trials = []
     current_trial = {}
     resp_keys = {
         "SlideSpanish.RESP", "SlideGermany.RESP", "SlideEnglish.RESP",
@@ -86,16 +84,86 @@ def parse_eprime_responses(txt_path: Path) -> dict[int, int]:
         if line == "*** LogFrame Start ***":
             current_trial = {}
         elif line == "*** LogFrame End ***":
-            if "StimVal" in current_trial and "Comprehension_RESP" in current_trial:
-                resp_lookup[current_trial["StimVal"]] = current_trial["Comprehension_RESP"]
+            proc = current_trial.get("Procedure", "")
+            if "StimVal" in current_trial and "Practice" not in proc:
+                trials.append(current_trial)
         elif ":" in line:
             key, val = [part.strip() for part in line.split(":", 1)]
             if key == "StimVal" and val.isdigit():
                 current_trial["StimVal"] = int(val)
+            elif key == "Procedure":
+                current_trial["Procedure"] = val
             elif key in resp_keys and val.isdigit():
                 current_trial["Comprehension_RESP"] = int(val)
 
-    return resp_lookup
+    if len(trials) > 150:
+        trials = trials[-150:]
+    return trials
+
+
+def align_vmrk_with_eprime(
+    raw: mne.io.Raw, txt_path: Path
+) -> list[tuple[int, int, int]]:
+    """
+    Decodes 7-bit wrapped BrainVision triggers (StimVal % 128) against the
+    ground-truth E-Prime .txt sequence using contiguous-offset matching.
+    """
+    eprime_trials = parse_eprime_sequence(txt_path)
+    events, event_id = mne.events_from_annotations(raw, verbose=False)
+    inv_id = {v: k for k, v in event_id.items()}
+
+    raw_stim_markers = []
+    for sample, _, code in events:
+        desc = inv_id[code]
+        if desc.startswith("Stimulus/"):
+            digits = "".join(filter(str.isdigit, desc))
+            if digits:
+                raw_stim_markers.append((int(sample), int(digits)))
+
+    n_mrk = len(raw_stim_markers)
+    n_epr = len(eprime_trials)
+
+    if n_mrk <= n_epr:
+        for offset in range(n_epr - n_mrk + 1):
+            if all(
+                raw_stim_markers[i][1] == (eprime_trials[offset + i]["StimVal"] % 128)
+                for i in range(n_mrk)
+            ):
+                matched = []
+                for i in range(n_mrk):
+                    sample = raw_stim_markers[i][0]
+                    tr = eprime_trials[offset + i]
+                    matched.append((sample, tr["StimVal"], tr.get("Comprehension_RESP", -1)))
+                return matched
+
+    SKIP_PENALTY = 5
+    dp = np.full((n_mrk + 1, n_epr + 1), -10**9, dtype=int)
+    dp[n_mrk, :] = 0
+    for i in range(n_mrk - 1, -1, -1):
+        m_val = raw_stim_markers[i][1]
+        for j in range(n_epr - 1, -1, -1):
+            t_mod = eprime_trials[j]["StimVal"] % 128
+            match_score = (10 + dp[i + 1, j + 1]) if m_val == t_mod else -10**9
+            skip_mrk = dp[i + 1, j] - SKIP_PENALTY
+            skip_epr = dp[i, j + 1] - (0 if i == 0 else SKIP_PENALTY)
+            dp[i, j] = max(match_score, skip_mrk, skip_epr)
+
+    matched = []
+    i, j = 0, 0
+    while i < n_mrk and j < n_epr:
+        sample, m_val = raw_stim_markers[i]
+        tr = eprime_trials[j]
+        t_mod = tr["StimVal"] % 128
+        if m_val == t_mod and dp[i, j] == 10 + dp[i + 1, j + 1]:
+            matched.append((sample, tr["StimVal"], tr.get("Comprehension_RESP", -1)))
+            i += 1
+            j += 1
+        elif dp[i + 1, j] - SKIP_PENALTY >= dp[i, j + 1] - (0 if i == 0 else SKIP_PENALTY):
+            i += 1
+        else:
+            j += 1
+
+    return matched
 
 
 def load_subject_recording(subject_id: str) -> tuple[mne.io.Raw, list[dict]]:
@@ -117,30 +185,14 @@ def load_subject_recording(subject_id: str) -> tuple[mne.io.Raw, list[dict]]:
     raw.filter(l_freq=0.5, h_freq=45.0, picks=["eeg", "eog"], verbose=False)
     raw.resample(250.0, npad="auto", verbose=False)
 
-    # Extract Stimulus/ triggers directly from .vmrk and attach E-Prime responses
-    resp_lookup = parse_eprime_responses(txt_path) if txt_path.exists() else {}
-    events, event_id = mne.events_from_annotations(raw, verbose=False)
-    inv_id = {v: k for k, v in event_id.items()}
-
-    matched_events = []
-    for sample, _, code in events:
-        desc = inv_id[code]
-        if not desc.startswith("Stimulus/"):
-            continue
-        digits = "".join(filter(str.isdigit, desc))
-        if digits:
-            stim_val = int(digits)
-            if 1 <= stim_val <= 150:
-                comp_resp = resp_lookup.get(stim_val, -1)
-                matched_events.append((int(sample), stim_val, comp_resp))
-
+    matched_events = align_vmrk_with_eprime(raw, txt_path)
     sfreq = raw.info["sfreq"]
     trial_records = []
+
     for idx, (sample, stim_val, comp_resp) in enumerate(matched_events):
         onset_sec = sample / sfreq
         nominal_dur = float(DURATION_MAP[stim_val])
 
-        # Clamp duration only if a rounded-up table duration reaches the next trial
         if idx + 1 < len(matched_events):
             max_dur = (matched_events[idx + 1][0] / sfreq) - onset_sec - 0.1
             dur = min(nominal_dur, max(0.5, max_dur))
@@ -158,7 +210,8 @@ def load_subject_recording(subject_id: str) -> tuple[mne.io.Raw, list[dict]]:
             }
         )
 
-    print(f"Subject {subject_id}: extracted {len(trial_records)} stimulus trials.")
+    lang_counts = Counter(t["lang"] for t in trial_records)
+    print(f"Subject {subject_id}: aligned {len(trial_records)} trials | {dict(lang_counts)}")
     return raw, trial_records
 
 
@@ -242,9 +295,9 @@ def save_all_trials_paginated_pdf(
                         ax.text(
                             ev_start + 0.1,
                             0.90,
-                            f"#{tr['trial_num']} {tr['lang'][:2].upper()} ({int(round(tr['duration']))}s)",
+                            f"#{tr['trial_num']} {tr['lang'][:2].upper()} [ID:{tr['stim_val']}] ({int(round(tr['duration']))}s)",
                             transform=ax.get_xaxis_transform(),
-                            fontsize=7.5,
+                            fontsize=7.0,
                             fontweight="bold",
                             color=color,
                             va="top",
@@ -353,4 +406,4 @@ if __name__ == "__main__":
         if (RAW_DIR / f"S_{subj}_E_0002_0001.vhdr").exists():
             raw_subj, trials = load_subject_recording(subj)
             save_all_trials_paginated_pdf(raw_subj, trials, subj, window_sec=45.0)
-            save_all_trials_matrix_png(raw_subj, trials, subj, channel="Cz")
+            #save_all_trials_matrix_png(raw_subj, trials, subj, channel="Cz")
