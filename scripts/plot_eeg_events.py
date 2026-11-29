@@ -1,4 +1,5 @@
 from pathlib import Path
+from matplotlib.backends.backend_pdf import PdfPages
 import matplotlib.pyplot as plt
 import mne
 import numpy as np
@@ -7,7 +8,7 @@ import numpy as np
 # 1. CONFIGURATION & STIMULUS METADATA
 # ==============================================================================
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-RAW_DIR = PROJECT_ROOT / "data/raw"
+RAW_DIR = PROJECT_ROOT / "data" / "raw"
 FIGURES_DIR = PROJECT_ROOT / "figures" / "eeg_events"
 FIGURES_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -58,13 +59,51 @@ def stimval_to_lang(stim_val: int) -> str:
 
 
 # ==============================================================================
-# 2. LOAD & ATTACH READABLE DURATION ANNOTATIONS
+# 2. E-PRIME RESPONSE PARSER & .VMRK TRIAL EXTRACTOR
 # ==============================================================================
-def load_with_language_annotations(subject_id: str) -> tuple[mne.io.Raw, list[dict]]:
+def parse_eprime_responses(txt_path: Path) -> dict[int, int]:
+    """
+    Parses E-Prime 3 .txt export (typically UTF-16LE) and returns a mapping
+    of {StimVal: Comprehension_RESP} (1=Yes, 2=Partial, 3=No).
+    """
+    text = ""
+    for enc in ("utf-16", "utf-8", "latin1"):
+        try:
+            text = txt_path.read_text(encoding=enc)
+            break
+        except UnicodeDecodeError:
+            continue
+
+    resp_lookup = {}
+    current_trial = {}
+    resp_keys = {
+        "SlideSpanish.RESP", "SlideGermany.RESP", "SlideEnglish.RESP",
+        "SlideItalian.RESP", "SlideKorean.RESP"
+    }
+
+    for line in text.splitlines():
+        line = line.strip()
+        if line == "*** LogFrame Start ***":
+            current_trial = {}
+        elif line == "*** LogFrame End ***":
+            if "StimVal" in current_trial and "Comprehension_RESP" in current_trial:
+                resp_lookup[current_trial["StimVal"]] = current_trial["Comprehension_RESP"]
+        elif ":" in line:
+            key, val = [part.strip() for part in line.split(":", 1)]
+            if key == "StimVal" and val.isdigit():
+                current_trial["StimVal"] = int(val)
+            elif key in resp_keys and val.isdigit():
+                current_trial["Comprehension_RESP"] = int(val)
+
+    return resp_lookup
+
+
+def load_subject_recording(subject_id: str) -> tuple[mne.io.Raw, list[dict]]:
     vhdr_path = RAW_DIR / f"S_{subject_id}_E_0002_0001.vhdr"
+    txt_path = RAW_DIR / f"S_{subject_id}_E_0002_0001.txt"
+
     raw = mne.io.read_raw_brainvision(vhdr_path, preload=True, verbose=False)
 
-    # Set non-EEG channel types cleanly
     ch_types = {}
     if "VEOG" in raw.ch_names:
         ch_types["VEOG"] = "eog"
@@ -74,146 +113,244 @@ def load_with_language_annotations(subject_id: str) -> tuple[mne.io.Raw, list[di
         ch_types["Audio"] = "misc"
     raw.set_channel_types(ch_types, on_unit_change="ignore")
 
-    # Light bandpass filter for clean visual inspection (0.5 - 45 Hz + 50 Hz notch)
     raw.notch_filter(freqs=[50.0], picks=["eeg", "eog"], verbose=False)
     raw.filter(l_freq=0.5, h_freq=45.0, picks=["eeg", "eog"], verbose=False)
     raw.resample(250.0, npad="auto", verbose=False)
 
-    # Convert BrainVision trigger markers into duration-aware MNE Annotations
+    # Extract Stimulus/ triggers directly from .vmrk and attach E-Prime responses
+    resp_lookup = parse_eprime_responses(txt_path) if txt_path.exists() else {}
     events, event_id = mne.events_from_annotations(raw, verbose=False)
-    code_to_stim = {}
-    for desc, code in event_id.items():
-        # Strictly require BrainVision 'Stimulus' prefix so 'Response/R 1' is ignored
+    inv_id = {v: k for k, v in event_id.items()}
+
+    matched_events = []
+    for sample, _, code in events:
+        desc = inv_id[code]
         if not desc.startswith("Stimulus/"):
             continue
         digits = "".join(filter(str.isdigit, desc))
-        if digits and 1 <= int(digits) <= 150:
-            code_to_stim[code] = int(digits)
+        if digits:
+            stim_val = int(digits)
+            if 1 <= stim_val <= 150:
+                comp_resp = resp_lookup.get(stim_val, -1)
+                matched_events.append((int(sample), stim_val, comp_resp))
 
     sfreq = raw.info["sfreq"]
-    onsets, durations, descriptions = [], [], []
     trial_records = []
-
-    for sample, _, code in events:
-        if code not in code_to_stim:
-            continue
-        stim_val = code_to_stim[code]
-        lang = stimval_to_lang(stim_val)
-        dur = float(DURATION_MAP[stim_val])
+    for idx, (sample, stim_val, comp_resp) in enumerate(matched_events):
         onset_sec = sample / sfreq
+        nominal_dur = float(DURATION_MAP[stim_val])
 
-        onsets.append(onset_sec)
-        durations.append(dur)
-        descriptions.append(f"{lang} (ID:{stim_val})")
+        # Clamp duration only if a rounded-up table duration reaches the next trial
+        if idx + 1 < len(matched_events):
+            max_dur = (matched_events[idx + 1][0] / sfreq) - onset_sec - 0.1
+            dur = min(nominal_dur, max(0.5, max_dur))
+        else:
+            dur = nominal_dur
+
         trial_records.append(
-            {"onset": onset_sec, "duration": dur, "lang": lang, "stim_val": stim_val}
+            {
+                "trial_num": idx + 1,
+                "onset": onset_sec,
+                "duration": dur,
+                "lang": stimval_to_lang(stim_val),
+                "stim_val": stim_val,
+                "resp": comp_resp,
+            }
         )
 
-    # Replace raw annotations with human-readable shaded spans
-    annot = mne.Annotations(onset=onsets, duration=durations, description=descriptions)
-    raw.set_annotations(annot)
+    print(f"Subject {subject_id}: extracted {len(trial_records)} stimulus trials.")
     return raw, trial_records
 
 
 # ==============================================================================
-# 3. STATIC MULTI-CHANNEL STACKED PLOT WITH SHADED EVENT WINDOWS
+# 3. METHOD A: PAGINATED MULTI-PAGE PDF COVERING ALL TRIALS
 # ==============================================================================
-def plot_static_eeg_window(
+def save_all_trials_paginated_pdf(
     raw: mne.io.Raw,
     trial_records: list[dict],
     subject_id: str,
-    window_sec: float = 35.0,
+    window_sec: float = 45.0,
 ) -> None:
-    """
-    Plots a 35-second continuous segment of key frontotemporal EEG channels,
-    VEOG, and the synchronized Audio track, with shaded event intervals.
-    """
-    # Start 2 seconds before the first sentence event
-    start_sec = max(0.0, trial_records[0]["onset"] - 2.0)
-    end_sec = min(raw.times[-1], start_sec + window_sec)
+    if not trial_records:
+        print(f"Skipping PDF for Subject {subject_id}: no trials found.")
+        return
 
-    # Representative subset of channels across scalp + EOG + Audio
     channels_to_plot = [
         ch for ch in ["Fp1", "Fz", "F7", "FC5", "T7", "Cz", "T8", "FC6", "Pz", "O1", "VEOG", "Audio"]
         if ch in raw.ch_names
     ]
 
-    data, times = raw.get_data(
-        picks=channels_to_plot,
-        start=int(start_sec * raw.info["sfreq"]),
-        stop=int(end_sec * raw.info["sfreq"]),
-        return_times=True,
+    first_onset = max(0.0, trial_records[0]["onset"] - 2.0)
+    last_end = min(raw.times[-1], trial_records[-1]["onset"] + trial_records[-1]["duration"] + 2.0)
+    sfreq = raw.info["sfreq"]
+
+    page_starts = np.arange(first_onset, last_end, window_sec)
+    pdf_path = FIGURES_DIR / f"S_{subject_id}_all_trials_strips.pdf"
+
+    with PdfPages(pdf_path) as pdf:
+        for page_idx, start_sec in enumerate(page_starts, start=1):
+            end_sec = min(last_end, start_sec + window_sec)
+
+            page_trials = [
+                tr for tr in trial_records
+                if (tr["onset"] + tr["duration"]) >= start_sec and tr["onset"] <= end_sec
+            ]
+            if not page_trials:
+                continue
+
+            data, times = raw.get_data(
+                picks=channels_to_plot,
+                start=int(start_sec * sfreq),
+                stop=int(end_sec * sfreq),
+                return_times=True,
+            )
+
+            fig, axes = plt.subplots(
+                len(channels_to_plot), 1,
+                figsize=(16, 10),
+                sharex=True,
+                dpi=120,
+            )
+            fig.suptitle(
+                f"Subject {subject_id} — Page {page_idx}/{len(page_starts)} "
+                f"({start_sec:.1f}s – {end_sec:.1f}s | Trials #{page_trials[0]['trial_num']}–#{page_trials[-1]['trial_num']})",
+                fontsize=12,
+                fontweight="bold",
+            )
+
+            for idx, (ax, ch_name) in enumerate(zip(axes, channels_to_plot)):
+                trace = data[idx]
+                if ch_name == "Audio":
+                    ax.plot(times, trace, color="#333333", linewidth=0.6)
+                    ax.set_ylabel("Audio", fontsize=8, rotation=0, labelpad=25, va="center")
+                elif ch_name == "VEOG":
+                    ax.plot(times, trace * 1e6, color="#8c564b", linewidth=0.7)
+                    ax.set_ylabel("VEOG\n(µV)", fontsize=8, rotation=0, labelpad=25, va="center")
+                else:
+                    ax.plot(times, trace * 1e6, color="#1b263b", linewidth=0.7)
+                    ax.set_ylabel(f"{ch_name}\n(µV)", fontsize=8, rotation=0, labelpad=25, va="center")
+
+                for tr in page_trials:
+                    ev_start = tr["onset"]
+                    ev_end = tr["onset"] + tr["duration"]
+                    color = LANG_COLORS[tr["lang"]]
+
+                    ax.axvspan(ev_start, ev_end, color=color, alpha=0.18, zorder=0)
+                    ax.axvline(ev_start, color=color, linestyle="--", linewidth=0.9, alpha=0.8)
+
+                    if idx == 0:
+                        ax.text(
+                            ev_start + 0.1,
+                            0.90,
+                            f"#{tr['trial_num']} {tr['lang'][:2].upper()} ({int(round(tr['duration']))}s)",
+                            transform=ax.get_xaxis_transform(),
+                            fontsize=7.5,
+                            fontweight="bold",
+                            color=color,
+                            va="top",
+                        )
+
+                ax.spines["top"].set_visible(False)
+                ax.spines["right"].set_visible(False)
+                ax.tick_params(axis="y", labelsize=7)
+
+            axes[-1].set_xlabel("Time (seconds)", fontsize=10)
+            axes[-1].set_xlim(start_sec, end_sec)
+            plt.tight_layout()
+            pdf.savefig(fig)
+            plt.close(fig)
+
+    print(f"Saved multi-page all-trials PDF -> {pdf_path}")
+
+
+# ==============================================================================
+# 4. METHOD B: SINGLE-IMAGE ALL-TRIALS ERP / ENVELOPE MATRIX
+# ==============================================================================
+def save_all_trials_matrix_png(
+    raw: mne.io.Raw,
+    trial_records: list[dict],
+    subject_id: str,
+    channel: str = "Cz",
+) -> None:
+    if not trial_records:
+        print(f"Skipping matrix PNG for Subject {subject_id}: no trials found.")
+        return
+
+    sfreq = raw.info["sfreq"]
+    tmin, tmax = -0.5, 8.0
+    n_samples = int((tmax - tmin) * sfreq)
+
+    lang_order = ["Spanish", "Italian", "German", "Korean", "English"]
+    sorted_trials = sorted(trial_records, key=lambda t: (lang_order.index(t["lang"]), t["stim_val"]))
+
+    ch_idx = raw.ch_names.index(channel)
+    full_data = raw.get_data(picks=[ch_idx])[0] * 1e6
+
+    matrix = np.zeros((len(sorted_trials), n_samples))
+    for row_idx, tr in enumerate(sorted_trials):
+        start_samp = int((tr["onset"] + tmin) * sfreq)
+        end_samp = start_samp + n_samples
+        if 0 <= start_samp and end_samp <= len(full_data):
+            epoch = full_data[start_samp:end_samp]
+            baseline = epoch[: int(0.5 * sfreq)].mean()
+            matrix[row_idx] = epoch - baseline
+
+    fig, ax = plt.subplots(figsize=(12, 9), dpi=150)
+    vmax = np.percentile(np.abs(matrix), 95)
+    im = ax.imshow(
+        matrix,
+        aspect="auto",
+        cmap="RdBu_r",
+        vmin=-vmax,
+        vmax=vmax,
+        extent=[tmin, tmax, len(sorted_trials), 0],
     )
 
-    fig, axes = plt.subplots(
-        len(channels_to_plot), 1,
-        figsize=(16, 10),
-        sharex=True,
-        dpi=150,
-    )
-    fig.suptitle(
-        f"Subject {subject_id} — Continuous EEG, EOG & Audio with Stimulus Events ({start_sec:.1f}s – {end_sec:.1f}s)",
+    ax.axvline(0.0, color="black", linestyle="-", linewidth=1.3, label="Sentence Onset")
+    offsets = [tr["duration"] for tr in sorted_trials]
+    y_rows = np.arange(len(sorted_trials)) + 0.5
+    ax.plot(offsets, y_rows, color="black", linestyle="--", linewidth=1.0, label="Sentence End (3–8s)")
+
+    prev_lang = None
+    for row_idx, tr in enumerate(sorted_trials):
+        if tr["lang"] != prev_lang:
+            if row_idx > 0:
+                ax.axhline(row_idx, color="black", linewidth=1.2)
+            count = sum(1 for t in sorted_trials if t["lang"] == tr["lang"])
+            ax.text(
+                tmax + 0.15,
+                row_idx + count / 2.0,
+                f"{tr['lang']} ({count})",
+                va="center",
+                ha="left",
+                fontsize=10,
+                fontweight="bold",
+                color=LANG_COLORS[tr["lang"]],
+            )
+            prev_lang = tr["lang"]
+
+    cbar = plt.colorbar(im, ax=ax, pad=0.14, shrink=0.8)
+    cbar.set_label("Amplitude (µV)", fontsize=10)
+
+    ax.set_title(
+        f"Subject {subject_id} — All {len(sorted_trials)} Trials Stacked (Channel {channel})",
         fontsize=13,
         fontweight="bold",
     )
-
-    for idx, (ax, ch_name) in enumerate(zip(axes, channels_to_plot)):
-        trace = data[idx]
-        if ch_name == "Audio":
-            ax.plot(times, trace, color="#333333", linewidth=0.7)
-            ax.set_ylabel("Audio", fontsize=8, rotation=0, labelpad=25, va="center")
-        elif ch_name == "VEOG":
-            ax.plot(times, trace * 1e6, color="#8c564b", linewidth=0.8)
-            ax.set_ylabel("VEOG\n(µV)", fontsize=8, rotation=0, labelpad=25, va="center")
-        else:
-            ax.plot(times, trace * 1e6, color="#1b263b", linewidth=0.8)
-            ax.set_ylabel(f"{ch_name}\n(µV)", fontsize=8, rotation=0, labelpad=25, va="center")
-
-        # Shade every stimulus window falling inside [start_sec, end_sec]
-        for tr in trial_records:
-            ev_start = tr["onset"]
-            ev_end = tr["onset"] + tr["duration"]
-            if ev_end < start_sec or ev_start > end_sec:
-                continue
-
-            color = LANG_COLORS[tr["lang"]]
-            ax.axvspan(ev_start, ev_end, color=color, alpha=0.18, zorder=0)
-            ax.axvline(ev_start, color=color, linestyle="--", linewidth=1.0, alpha=0.8)
-
-            # Label event at the top of the first subplot
-            if idx == 0:
-                ax.text(
-                    ev_start + 0.15,
-                    0.88,
-                    f"{tr['lang']} ({int(tr['duration'])}s)\nID:{tr['stim_val']}",
-                    transform=ax.get_xaxis_transform(),
-                    fontsize=8,
-                    fontweight="bold",
-                    color=color,
-                    va="top",
-                )
-
-        ax.spines["top"].set_visible(False)
-        ax.spines["right"].set_visible(False)
-        ax.tick_params(axis="y", labelsize=7)
-
-    axes[-1].set_xlabel("Time (seconds)", fontsize=10)
-    axes[-1].set_xlim(start_sec, end_sec)
+    ax.set_xlabel("Time Relative to Sentence Onset (seconds)", fontsize=10)
+    ax.set_ylabel("Trial Index (Grouped by Language)", fontsize=10)
+    ax.legend(loc="lower right", frameon=True)
 
     plt.tight_layout()
-    out_path = FIGURES_DIR / f"S_{subject_id}_eeg_events.png"
-    plt.savefig(out_path)
+    png_path = FIGURES_DIR / f"S_{subject_id}_all_trials_matrix_{channel}.png"
+    plt.savefig(png_path)
     plt.close(fig)
-    print(f"Saved static EEG + events plot -> {out_path}")
+    print(f"Saved all-trials matrix PNG -> {png_path}")
 
 
 if __name__ == "__main__":
-    # 1. Generate static PNG plots for all 6 subjects
     for subj in ["0009", "0010", "0013", "0014", "0015", "0017"]:
         if (RAW_DIR / f"S_{subj}_E_0002_0001.vhdr").exists():
-            raw_subj, trials = load_with_language_annotations(subj)
-            plot_static_eeg_window(raw_subj, trials, subj, window_sec=35.0)
-
-    #2. Optional: Launch MNE's interactive browser for Subject 0009 (if running with a display)
-    raw_0009, _ = load_with_language_annotations("0009")
-    raw_0009.plot(duration=20.0, n_channels=20, scalings={"eeg": 40e-6, "eog": 150e-6}, block=True)
+            raw_subj, trials = load_subject_recording(subj)
+            save_all_trials_paginated_pdf(raw_subj, trials, subj, window_sec=45.0)
+            save_all_trials_matrix_png(raw_subj, trials, subj, channel="Cz")

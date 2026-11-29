@@ -1,7 +1,6 @@
 from pathlib import Path
 import mne
 import numpy as np
-import pandas as pd
 
 # ==============================================================================
 # 1. STIMULUS METADATA (StimVal -> Language & Exact Duration in Seconds)
@@ -46,13 +45,14 @@ def get_language_info(stim_val: int) -> tuple[str, int]:
 
 
 # ==============================================================================
-# 2. E-PRIME LOG PARSER (.txt)
+# 2. E-PRIME SEQUENCE PARSER & 7-BIT MODULO-128 ALIGNER
 # ==============================================================================
-def parse_eprime_txt(txt_path: Path) -> pd.DataFrame:
+def parse_eprime_sequence(txt_path: Path) -> list[dict]:
     """
-    Parses E-Prime 3 .txt export (typically UTF-16LE) to extract StimVal
-    and comprehension responses (Slide[Lang].RESP: 1=Yes, 2=Partial, 3=No).
+    Extracts the ordered sequence of experimental trials from E-Prime 3 .txt,
+    ignoring any practice frames.
     """
+    text = ""
     for enc in ("utf-16", "utf-8", "latin1"):
         try:
             text = txt_path.read_text(encoding=enc)
@@ -60,7 +60,7 @@ def parse_eprime_txt(txt_path: Path) -> pd.DataFrame:
         except UnicodeDecodeError:
             continue
 
-    records = []
+    trials = []
     current_trial = {}
     resp_keys = {
         "SlideSpanish.RESP", "SlideGermany.RESP", "SlideEnglish.RESP",
@@ -72,16 +72,74 @@ def parse_eprime_txt(txt_path: Path) -> pd.DataFrame:
         if line == "*** LogFrame Start ***":
             current_trial = {}
         elif line == "*** LogFrame End ***":
-            if "StimVal" in current_trial:
-                records.append(current_trial)
+            proc = current_trial.get("Procedure", "")
+            if "StimVal" in current_trial and "Practice" not in proc:
+                trials.append(current_trial)
         elif ":" in line:
             key, val = [part.strip() for part in line.split(":", 1)]
-            if key == "StimVal":
+            if key == "StimVal" and val.isdigit():
                 current_trial["StimVal"] = int(val)
+            elif key == "Procedure":
+                current_trial["Procedure"] = val
             elif key in resp_keys and val.isdigit():
                 current_trial["Comprehension_RESP"] = int(val)
 
-    return pd.DataFrame(records)
+    # Ensure only the 150 main experiment trials are kept if practice frames lacked tags
+    if len(trials) > 150:
+        trials = trials[-150:]
+    return trials
+
+
+def align_vmrk_with_eprime(
+    raw: mne.io.Raw, txt_path: Path
+) -> list[tuple[int, int, int]]:
+    """
+    Aligns BrainVision 'Stimulus/' triggers (including S 0 for StimVal=128 and
+    wrapped 1..22 for StimVal=129..150) with the true StimVal sequence in E-Prime
+    via Longest Common Subsequence (LCS) dynamic programming.
+    """
+    eprime_trials = parse_eprime_sequence(txt_path)
+    events, event_id = mne.events_from_annotations(raw, verbose=False)
+    inv_id = {v: k for k, v in event_id.items()}
+
+    raw_stim_markers = []
+    for sample, _, code in events:
+        desc = inv_id[code]
+        if desc.startswith("Stimulus/"):
+            digits = "".join(filter(str.isdigit, desc))
+            if digits:
+                raw_stim_markers.append((int(sample), int(digits)))
+
+    n_mrk = len(raw_stim_markers)
+    n_epr = len(eprime_trials)
+
+    # DP table matching 7-bit hardware triggers (m_val == t_val % 128)
+    dp = np.zeros((n_mrk + 1, n_epr + 1), dtype=int)
+    for i in range(n_mrk - 1, -1, -1):
+        m_val = raw_stim_markers[i][1]
+        for j in range(n_epr - 1, -1, -1):
+            t_val = eprime_trials[j]["StimVal"]
+            if m_val == t_val or m_val == (t_val % 128):
+                dp[i, j] = 1 + dp[i + 1, j + 1]
+            else:
+                dp[i, j] = max(dp[i + 1, j], dp[i, j + 1])
+
+    matched_events = []
+    i, j = 0, 0
+    while i < n_mrk and j < n_epr:
+        sample, m_val = raw_stim_markers[i]
+        t_val = eprime_trials[j]["StimVal"]
+        if m_val == t_val or m_val == (t_val % 128):
+            comp_resp = eprime_trials[j].get("Comprehension_RESP", -1)
+            matched_events.append((sample, t_val, comp_resp))
+            i += 1
+            j += 1
+        elif dp[i + 1, j] >= dp[i, j + 1]:
+            i += 1
+        else:
+            j += 1
+
+    return matched_events
 
 
 # ==============================================================================
@@ -117,7 +175,6 @@ def preprocess_subject(
     raw.set_montage(montage, on_missing="ignore", verbose=False)
 
     # --- C. Filter at Native 2500 Hz (Anti-Aliasing + 50 Hz Line Notch) ---
-    # Only filter EEG and EOG channels (leave 'Audio' untouched)
     raw.notch_filter(freqs=[50.0, 100.0], picks=["eeg", "eog"], verbose=False)
     raw.filter(l_freq=l_freq, h_freq=h_freq, picks=["eeg", "eog"], verbose=False)
 
@@ -141,24 +198,9 @@ def preprocess_subject(
     # --- F. Integer Decimation (2500 Hz -> 250 Hz, factor of 10) ---
     raw.resample(sfreq=target_sfreq, npad="auto", verbose=False)
 
-    # --- G. Extract Stimulus Events & Merge E-Prime Comprehension Labels ---
-    events, event_id = mne.events_from_annotations(raw, verbose=False)
-    eprime_df = parse_eprime_txt(txt_path)
-    resp_lookup = dict(zip(eprime_df["StimVal"], eprime_df["Comprehension_RESP"]))
-
-    code_to_stimval = {}
-    for desc, code in event_id.items():
-        # Strictly require BrainVision 'Stimulus/' prefix so 'Response/R 1..3' is ignored
-        if not desc.startswith("Stimulus/"):
-            continue
-        digits = "".join(filter(str.isdigit, desc))
-        if digits:
-            val = int(digits)
-            if 1 <= val <= 150:
-                code_to_stimval[code] = val
-
-    stim_events = [e for e in events if e[2] in code_to_stimval]
-    print(f"  Matched {len(stim_events)} stimulus trials (expected 150)")
+    # --- G. Align Stimulus Events with E-Prime Log (Fixing 7-bit Wrap-Around) ---
+    matched_events = align_vmrk_with_eprime(raw, txt_path)
+    print(f"  Aligned {len(matched_events)} stimulus trials")
 
     # --- H. Variable-Duration Trial Slicing -> 400 ms & 1 s Sliding Windows ---
     window_configs = {
@@ -180,15 +222,16 @@ def preprocess_subject(
         y_comp = []
         stim_ids = []
 
-        for sample_onset, _, event_code in stim_events:
-            stim_val = code_to_stimval[event_code]
+        for idx, (sample_onset, stim_val, comp_label) in enumerate(matched_events):
             duration_sec = DURATION_MAP[stim_val]
             _, lang_id = get_language_info(stim_val)
-            comp_label = resp_lookup.get(stim_val, -1)
 
-            trial_end = sample_onset + int(round(duration_sec * sfreq))
-            if trial_end > eeg_data.shape[1]:
-                continue
+            nominal_end = sample_onset + int(round(duration_sec * sfreq))
+            if idx + 1 < len(matched_events):
+                next_onset = matched_events[idx + 1][0]
+                trial_end = min(nominal_end, next_onset, eeg_data.shape[1])
+            else:
+                trial_end = min(nominal_end, eeg_data.shape[1])
 
             for start in range(sample_onset, trial_end - win_samples + 1, step_samples):
                 segment = eeg_data[:, start : start + win_samples]
