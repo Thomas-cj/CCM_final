@@ -12,11 +12,11 @@ from torch.utils.data import DataLoader, TensorDataset
 # ==============================================================================
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PREPROCESSED_DIR = PROJECT_ROOT / "data" / "preprocessed"
-RESULTS_DIR = PROJECT_ROOT / "results" / "shallow_fbcsp"
+RESULTS_DIR = PROJECT_ROOT / "results" / "shallow_fbcsp_binary"
 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
 SUBJECTS = ["0009", "0010", "0013", "0014", "0015", "0017"]
-LANG_NAMES = ["Spanish", "Italian", "German", "Korean", "English"]
+CLASS_NAMES = ["Not Understood", "Understood"]
 
 
 # ==============================================================================
@@ -35,7 +35,7 @@ class ShallowFBCSPNet(nn.Module):
     def __init__(
         self,
         n_chans: int = 61,
-        n_classes: int = 5,
+        n_classes: int = 2,
         n_times: int = 250,
         n_filters_time: int = 40,
         n_filters_spat: int = 40,
@@ -111,7 +111,7 @@ class ShallowFBCSPNet(nn.Module):
         return x.squeeze(-1).squeeze(-1)  # (batch, n_classes)
 
 
-def build_model_for_scale(scale: str, n_chans: int = 61, n_classes: int = 5) -> ShallowFBCSPNet:
+def build_model_for_scale(scale: str, n_chans: int = 61, n_classes: int = 2) -> ShallowFBCSPNet:
     """Selects temporal kernel/pooling sizes suited to 1000ms (250) vs 400ms (100) at 250 Hz."""
     if scale == "1000ms":
         return ShallowFBCSPNet(
@@ -137,21 +137,31 @@ def build_model_for_scale(scale: str, n_chans: int = 61, n_classes: int = 5) -> 
 # ==============================================================================
 # 3. DATA LOADING, TRAINING & CONFUSION MATRIX PLOTTING UTILITIES
 # ==============================================================================
-def load_dataset(scale: str = "1000ms") -> dict[str, np.ndarray]:
+def load_dataset(scale: str = "400ms") -> dict[str, np.ndarray]:
+    """
+    Loads all subjects and filters to binary comprehension labels per Ariza et al. (Section 4.2):
+      - y_comprehension == 3 ("No")  -> 0 ("Not Understood")
+      - y_comprehension == 1 ("Yes") -> 1 ("Understood")
+      - Excludes partial comprehension (2) and missing responses (-1).
+    """
     X_list, y_list, stim_list, subj_list = [], [], [], []
     for subj in SUBJECTS:
         path = PREPROCESSED_DIR / f"S_{subj}_{scale}.npz"
         if not path.exists():
             continue
         d = np.load(path)
-        X_list.append(d["X"])
-        y_list.append(d["y_language"])
-        stim_list.append(d["stim_val"])
-        subj_list.append(d["subject_id"])
+        y_comp = d["y_comprehension"]
+        valid_mask = np.isin(y_comp, [1, 3])
+
+        y_bin = np.where(y_comp[valid_mask] == 1, 1, 0).astype(np.int64)
+        X_list.append(d["X"][valid_mask])
+        y_list.append(y_bin)
+        stim_list.append(d["stim_val"][valid_mask])
+        subj_list.append(d["subject_id"][valid_mask])
 
     return {
         "X": np.concatenate(X_list, axis=0),               # (N, 61, T)
-        "y": np.concatenate(y_list, axis=0),               # (N,)
+        "y": np.concatenate(y_list, axis=0),               # (N,) in {0, 1}
         "stim_val": np.concatenate(stim_list, axis=0),     # (N,)
         "subject_id": np.concatenate(subj_list, axis=0),   # (N,)
     }
@@ -162,9 +172,9 @@ def draw_confusion_matrix(
     y_true: np.ndarray,
     y_pred: np.ndarray,
     title: str,
-) -> None:
+):
     """Renders a row-normalized percentage confusion matrix with raw sample counts."""
-    labels = list(range(len(LANG_NAMES)))
+    labels = list(range(len(CLASS_NAMES)))
     cm = confusion_matrix(y_true, y_pred, labels=labels)
     row_sums = np.maximum(cm.sum(axis=1, keepdims=True), 1)
     cm_pct = (cm.astype(np.float64) / row_sums) * 100.0
@@ -172,16 +182,16 @@ def draw_confusion_matrix(
     im = ax.imshow(cm_pct, interpolation="nearest", cmap="Blues", vmin=0.0, vmax=100.0)
     ax.set_title(title, fontsize=11, fontweight="bold", pad=10)
 
-    tick_marks = np.arange(len(LANG_NAMES))
+    tick_marks = np.arange(len(CLASS_NAMES))
     ax.set_xticks(tick_marks)
-    ax.set_xticklabels(LANG_NAMES, rotation=25, ha="right", fontsize=9)
+    ax.set_xticklabels(CLASS_NAMES, rotation=20, ha="right", fontsize=9)
     ax.set_yticks(tick_marks)
-    ax.set_yticklabels(LANG_NAMES, fontsize=9)
-    ax.set_ylabel("True Language", fontsize=10)
-    ax.set_xlabel("Predicted Language", fontsize=10)
+    ax.set_yticklabels(CLASS_NAMES, fontsize=9)
+    ax.set_ylabel("True Comprehension", fontsize=10)
+    ax.set_xlabel("Predicted Comprehension", fontsize=10)
 
-    for i in range(len(LANG_NAMES)):
-        for j in range(len(LANG_NAMES)):
+    for i in range(len(CLASS_NAMES)):
+        for j in range(len(CLASS_NAMES)):
             pct = cm_pct[i, j]
             count = cm[i, j]
             text_color = "white" if pct > 50.0 else "black"
@@ -192,7 +202,7 @@ def draw_confusion_matrix(
                 ha="center",
                 va="center",
                 color=text_color,
-                fontsize=8.5,
+                fontsize=9,
             )
 
     return im
@@ -214,9 +224,10 @@ def train_and_eval_fold(
     np.random.seed(seed)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # Inverse-frequency class weights handle slight trial count imbalances (e.g., S_0013)
-    class_counts = np.bincount(y_train, minlength=5).astype(np.float32)
-    class_weights = class_counts.sum() / (5.0 * np.maximum(class_counts, 1.0))
+    n_classes = len(CLASS_NAMES)
+    # Inverse-frequency class weights handle unequal Understood vs. Not Understood counts
+    class_counts = np.bincount(y_train, minlength=n_classes).astype(np.float32)
+    class_weights = class_counts.sum() / (float(n_classes) * np.maximum(class_counts, 1.0))
     criterion = nn.CrossEntropyLoss(weight=torch.tensor(class_weights, device=device))
 
     train_ds = TensorDataset(
@@ -230,7 +241,9 @@ def train_and_eval_fold(
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True)
     val_loader = DataLoader(val_ds, batch_size=batch_size * 2, shuffle=False)
 
-    model = build_model_for_scale(scale=scale, n_chans=X_train.shape[1], n_classes=5).to(device)
+    model = build_model_for_scale(
+        scale=scale, n_chans=X_train.shape[1], n_classes=n_classes
+    ).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
 
@@ -267,13 +280,12 @@ def train_and_eval_fold(
 # ==============================================================================
 # 4. EVALUATION PROTOCOL WITH CONFUSION MATRICES
 # ==============================================================================
-def run_within_subject_cv(scale: str = "1000ms", n_splits: int = 5, epochs: int = 80) -> None:
+def run_within_subject_cv(scale: str = "400ms", n_splits: int = 5, epochs: int = 80) -> None:
     """
-    5-fold StratifiedGroupKFold per subject grouped by `stim_val`.
-    Grouping by `stim_val` ensures 50%-overlapping windows from the same sentence
-    never appear in both train and validation splits.
+    5-fold StratifiedGroupKFold per subject grouped by `stim_val` for binary
+    comprehension (Not Understood vs. Understood).
     """
-    print(f"\n=== ShallowFBCSPNet Within-Subject 5-Fold Sentence-Grouped CV ({scale}) ===")
+    print(f"\n=== ShallowFBCSPNet Binary Comprehension Within-Subject {n_splits}-Fold CV ({scale}) ===")
     data = load_dataset(scale)
     subj_accs = []
     per_subject_results = {}
@@ -283,7 +295,7 @@ def run_within_subject_cv(scale: str = "1000ms", n_splits: int = 5, epochs: int 
         mask = data["subject_id"] == subj
         X_s, y_s, groups_s = data["X"][mask], data["y"][mask], data["stim_val"][mask]
 
-        sgkf = StratifiedGroupKFold(n_splits=n_splits)
+        sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=42)
         oof_preds = np.zeros_like(y_s)
 
         for fold, (tr_idx, va_idx) in enumerate(sgkf.split(X_s, y_s, groups=groups_s)):
@@ -302,37 +314,41 @@ def run_within_subject_cv(scale: str = "1000ms", n_splits: int = 5, epochs: int 
         all_y_true.append(y_s)
         all_y_pred.append(oof_preds)
 
-        print(f"\nSubject {subj} | Accuracy: {acc * 100:.2f}%")
-        print(confusion_matrix(y_s, oof_preds, labels=list(range(len(LANG_NAMES)))))
+        counts_s = np.bincount(y_s, minlength=len(CLASS_NAMES))
+        print(
+            f"\nSubject {subj} (Not Understood: {counts_s[0]}, Understood: {counts_s[1]}) "
+            f"| Accuracy: {acc * 100:.2f}%"
+        )
+        print(confusion_matrix(y_s, oof_preds, labels=list(range(len(CLASS_NAMES)))))
 
     y_all = np.concatenate(all_y_true)
     preds_all = np.concatenate(all_y_pred)
     mean_acc = np.mean(subj_accs) * 100.0
     std_acc = np.std(subj_accs) * 100.0
 
-    print(f"\nMean Within-Subject Accuracy ({scale}): {mean_acc:.2f}% ± {std_acc:.2f}%")
+    print(f"\nMean Within-Subject Binary Accuracy ({scale}): {mean_acc:.2f}% ± {std_acc:.2f}%")
     print("\nAggregate Classification Report (All Subjects Pooled):")
-    print(classification_report(y_all, preds_all, target_names=LANG_NAMES, digits=3))
+    print(classification_report(y_all, preds_all, target_names=CLASS_NAMES, digits=3))
     print("Aggregate Confusion Matrix (Rows = True, Cols = Predicted):")
-    print(confusion_matrix(y_all, preds_all, labels=list(range(len(LANG_NAMES)))))
+    print(confusion_matrix(y_all, preds_all, labels=list(range(len(CLASS_NAMES)))))
 
     # 1. Save Aggregate Confusion Matrix PNG
-    fig_agg, ax_agg = plt.subplots(figsize=(7, 6), dpi=150)
+    fig_agg, ax_agg = plt.subplots(figsize=(6.5, 5.5), dpi=150)
     im = draw_confusion_matrix(
         ax_agg,
         y_all,
         preds_all,
-        title=f"ShallowFBCSPNet ({scale}) — All Subjects Pooled\nMean Accuracy: {mean_acc:.2f}% ± {std_acc:.2f}%",
+        title=f"ShallowFBCSPNet Binary ({scale}) — All Subjects Pooled\nMean Accuracy: {mean_acc:.2f}% ± {std_acc:.2f}%",
     )
     cbar = fig_agg.colorbar(im, ax=ax_agg, fraction=0.046, pad=0.04)
     cbar.set_label("Row-Normalized Recall (%)", fontsize=9)
     plt.tight_layout()
-    agg_path = RESULTS_DIR / f"cm_within_subject_aggregate_{scale}.png"
+    agg_path = RESULTS_DIR / f"cm_binary_within_subject_aggregate_{scale}.png"
     plt.savefig(agg_path)
     plt.close(fig_agg)
 
     # 2. Save 2x3 Per-Subject Confusion Matrix Grid PNG
-    fig_grid, axes = plt.subplots(2, 3, figsize=(16, 10), dpi=150)
+    fig_grid, axes = plt.subplots(2, 3, figsize=(15, 9.5), dpi=150)
     for ax, subj in zip(axes.flat, SUBJECTS):
         y_s, oof_preds, acc = per_subject_results[subj]
         draw_confusion_matrix(
@@ -342,13 +358,13 @@ def run_within_subject_cv(scale: str = "1000ms", n_splits: int = 5, epochs: int 
             title=f"Subject {subj} (Acc: {acc * 100:.2f}%)",
         )
     fig_grid.suptitle(
-        f"ShallowFBCSPNet ({scale}) — Per-Subject Out-of-Fold Confusion Matrices",
+        f"ShallowFBCSPNet Binary ({scale}) — Per-Subject Out-of-Fold Confusion Matrices",
         fontsize=14,
         fontweight="bold",
         y=1.01,
     )
     plt.tight_layout()
-    grid_path = RESULTS_DIR / f"cm_within_subject_per_subject_{scale}.png"
+    grid_path = RESULTS_DIR / f"cm_binary_within_subject_per_subject_{scale}.png"
     plt.savefig(grid_path, bbox_inches="tight")
     plt.close(fig_grid)
 

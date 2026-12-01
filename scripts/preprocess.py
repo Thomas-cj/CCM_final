@@ -49,8 +49,10 @@ def get_language_info(stim_val: int) -> tuple[str, int]:
 # ==============================================================================
 def parse_eprime_sequence(txt_path: Path) -> list[dict]:
     """
-    Extracts the ordered sequence of experimental trials from E-Prime 3 .txt,
-    ignoring any practice frames.
+    Extracts the ordered sequence of experimental trials from E-Prime 3 .txt
+    using a frame stack so nested LogFrame levels (e.g., StimVal in a child
+    stimulus frame and Slide[Lang].RESP in the parent trial frame) stay linked,
+    while ignoring any practice blocks.
     """
     text = ""
     for enc in ("utf-16", "utf-8", "latin1"):
@@ -60,29 +62,49 @@ def parse_eprime_sequence(txt_path: Path) -> list[dict]:
         except UnicodeDecodeError:
             continue
 
-    trials = []
-    current_trial = {}
+    trials: list[dict] = []
+    frame_stack: list[dict] = []
     resp_keys = {
-        "SlideSpanish.RESP", "SlideGermany.RESP", "SlideEnglish.RESP",
-        "SlideItalian.RESP", "SlideKorean.RESP"
+        "SlideSpanish.RESP",
+        "SlideGermany.RESP",
+        "SlideEnglish.RESP",
+        "SlideItalian.RESP",
+        "SlideKorean.RESP",
     }
 
-    for line in text.splitlines():
-        line = line.strip()
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
         if line == "*** LogFrame Start ***":
-            current_trial = {}
+            frame_stack.append({"_trial_start_idx": len(trials)})
         elif line == "*** LogFrame End ***":
-            proc = current_trial.get("Procedure", "")
-            if "StimVal" in current_trial and "Practice" not in proc:
-                trials.append(current_trial)
-        elif ":" in line:
+            if not frame_stack:
+                continue
+            frame = frame_stack.pop()
+            start_idx = frame.pop("_trial_start_idx")
+
+            # Check Procedure on current frame and any enclosing ancestor frames
+            procs = [frame.get("Procedure", "")] + [
+                anc.get("Procedure", "") for anc in frame_stack
+            ]
+            is_practice = any("Practice" in p for p in procs)
+
+            if is_practice:
+                # Remove any child trials recorded before the parent Practice tag was read
+                del trials[start_idx:]
+            elif "StimVal" in frame:
+                trials.append(frame)
+            elif "Comprehension_RESP" in frame and len(trials) > start_idx:
+                # Attach parent-level response to the child stimulus trial recorded inside it
+                if "Comprehension_RESP" not in trials[-1]:
+                    trials[-1]["Comprehension_RESP"] = frame["Comprehension_RESP"]
+        elif ":" in line and frame_stack:
             key, val = [part.strip() for part in line.split(":", 1)]
             if key == "StimVal" and val.isdigit():
-                current_trial["StimVal"] = int(val)
+                frame_stack[-1]["StimVal"] = int(val)
             elif key == "Procedure":
-                current_trial["Procedure"] = val
+                frame_stack[-1]["Procedure"] = val
             elif key in resp_keys and val.isdigit():
-                current_trial["Comprehension_RESP"] = int(val)
+                frame_stack[-1]["Comprehension_RESP"] = int(val)
 
     # Ensure only the 150 main experiment trials are kept if practice frames lacked tags
     if len(trials) > 150:
@@ -152,7 +174,7 @@ def preprocess_subject(
     target_sfreq: float = 250.0,
     l_freq: float = 0.5,
     h_freq: float = 45.0,
-    zscore_windows: bool = True,
+    zscore_continuous: bool = True,
 ) -> dict:
     """
     Preprocesses a single subject's BrainVision recording according to the
@@ -178,14 +200,17 @@ def preprocess_subject(
     raw.notch_filter(freqs=[50.0, 100.0], picks=["eeg", "eog"], verbose=False)
     raw.filter(l_freq=l_freq, h_freq=h_freq, picks=["eeg", "eog"], verbose=False)
 
-    # --- D. EOG Artifact Removal via ICA (Using VEOG & HEOG) ---
+    # --- D. EOG Artifact Removal via ICA (Retaining 99% Scalp Variance) ---
     raw_ica = raw.copy().filter(l_freq=1.0, h_freq=None, picks="eeg", verbose=False)
-    ica = mne.preprocessing.ICA(n_components=20, method="picard", random_state=42, verbose=False)
+    ica = mne.preprocessing.ICA(
+        n_components=0.99, method="picard", random_state=42, verbose=False
+    )
     ica.fit(raw_ica, picks="eeg", verbose=False)
 
     eog_indices, _ = ica.find_bads_eog(raw, ch_name=["VEOG", "HEOG"], verbose=False)
     ica.exclude = eog_indices
     ica.apply(raw, verbose=False)
+    print(f"  ICA components: {ica.n_components_} | Excluded EOG: {eog_indices}")
 
     # --- E. Drop VEOG, HEOG & Audio -> Enforce Exact 61 Scalp EEG Channels ---
     non_eeg = [ch for ch in ["VEOG", "HEOG", "Audio"] if ch in raw.ch_names]
@@ -200,19 +225,29 @@ def preprocess_subject(
 
     # --- G. Align Stimulus Events with E-Prime Log (Fixing 7-bit Wrap-Around) ---
     matched_events = align_vmrk_with_eprime(raw, txt_path)
-    print(f"  Aligned {len(matched_events)} stimulus trials")
+    comp_counts = {}
+    for _, _, c in matched_events:
+        comp_counts[c] = comp_counts.get(c, 0) + 1
+    print(f"  Aligned {len(matched_events)} stimulus trials | Comprehension counts: {comp_counts}")
 
-    # --- H. Variable-Duration Trial Slicing -> 400 ms & 1 s Sliding Windows ---
+    # --- H. Continuous Per-Channel Normalization & Variable-Duration Slicing ---
+    sfreq = raw.info["sfreq"]
+    eeg_data = raw.get_data()  # Shape: (61, total_samples)
+    ch_names = np.array(raw.ch_names)
+
+    # Normalize once per channel across the continuous recording so relative
+    # spatial energy differences across the 61 electrodes are preserved per window
+    if zscore_continuous:
+        ch_mean = np.mean(eeg_data, axis=-1, keepdims=True)
+        ch_std = np.std(eeg_data, axis=-1, keepdims=True)
+        eeg_data = (eeg_data - ch_mean) / np.where(ch_std == 0, 1.0, ch_std)
+
     window_configs = {
         "400ms": {"win_sec": 0.4, "step_sec": 0.2},   # 50% overlap (100 samples @ 250 Hz)
         "1000ms": {"win_sec": 1.0, "step_sec": 0.5},  # 50% overlap (250 samples @ 250 Hz)
     }
 
     outputs = {}
-    sfreq = raw.info["sfreq"]
-    eeg_data = raw.get_data()  # Shape: (61, total_samples)
-    ch_names = np.array(raw.ch_names)
-
     for scale_name, cfg in window_configs.items():
         win_samples = int(round(cfg["win_sec"] * sfreq))
         step_samples = int(round(cfg["step_sec"] * sfreq))
@@ -236,12 +271,8 @@ def preprocess_subject(
             for start in range(sample_onset, trial_end - win_samples + 1, step_samples):
                 segment = eeg_data[:, start : start + win_samples]
 
-                # Remove mean AND linear trend per window
+                # Remove mean AND linear trend per window (Ariza et al. Section 2.1)
                 segment_detrended = mne.filter.detrend(segment, order=1, axis=-1)
-
-                if zscore_windows:
-                    std = np.std(segment_detrended, axis=-1, keepdims=True)
-                    segment_detrended = segment_detrended / np.where(std == 0, 1.0, std)
 
                 X_windows.append(segment_detrended)
                 y_lang.append(lang_id)
